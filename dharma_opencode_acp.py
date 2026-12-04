@@ -24,6 +24,7 @@ Cualquier OTRO método se responde -32601 (fail closed), no `{}` de éxito falso
 import hashlib
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -32,6 +33,15 @@ import time
 import dharma_cli as d
 
 KIRO_PROTOCOL_VERSION = "2025-08-22"
+# Kiro Crew añade `[AGENT SYSTEM PROMPT]...[END AGENT SYSTEM PROMPT]` en cada
+# turno. Si la sesión de OpenCode ya la tiene y el texto no cambió, no hace
+# falta reenviarla: reduce tokens facturables sin tocar `[SESSION CONTEXT]`.
+AGENT_SYSTEM_PROMPT_RE = re.compile(
+    r"\[AGENT SYSTEM PROMPT\]\s*(.*?)\s*\[END AGENT SYSTEM PROMPT\]",
+    re.DOTALL,
+)
+DEDUP_AGENT_SYSTEM_PROMPT = os.environ.get("DHARMA_DEDUP_AGENT_SYSTEM_PROMPT", "1").lower() \
+    not in ("0", "false", "no", "")
 # Registro de las sesiones de OpenCode que crea este puente. Solo se usa para
 # limpiar las viejas: nunca toca sesiones creadas por el usuario en OpenCode.
 SESSION_REGISTRY = os.path.expanduser("~/.kiro/crew/dharma_opencode_sessions.json")
@@ -318,6 +328,7 @@ class Bridge:
         self.init_waiting = None   # kiro_id del initialize
         self.mcp_servers = []      # nombres de servidores MCP de la sesión
         self.current_model = ""    # modelo activo, sin prefijo para Kiro
+        self.session_agent_system_prompt = {}  # sid -> último system idéntico
         self.child_env = dict(os.environ)
         # Para que OpenCode pida permiso por herramienta y Kiro Crew muestre la
         # tarjeta de aprobación. El usuario puede traer su propio valor.
@@ -385,6 +396,51 @@ class Bridge:
             "sessionId": self.session_id, "configId": "model", "value": model,
         }, None, "set_model")
         self._emit_agent_switched(model)
+
+    def _process_prompt_params(self, params: dict) -> dict:
+        """Deduplicar `[AGENT SYSTEM PROMPT]` repetido en la misma sesión.
+
+        Kiro Crew lo vuelve a insertar cada turno. Si es byte-idéntico a lo ya
+        enviado en esta sesión de OpenCode, no se reenvía; si cambia, sí.
+        No toca `[SESSION CONTEXT]`, memoria, `[RUNTIME]`, `[CURRENT USER REQUEST]`.
+        """
+        if not DEDUP_AGENT_SYSTEM_PROMPT:
+            return params
+        prompt = params.get("prompt")
+        if not isinstance(prompt, list):
+            return params
+        sid = params.get("sessionId") or self.session_id
+        if not sid:
+            return params
+
+        changed = False
+        new_prompt = []
+        last_seen = None
+        for block in prompt:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                text = block["text"]
+                matches = list(AGENT_SYSTEM_PROMPT_RE.finditer(text))
+                if matches:
+                    new_text = text
+                    last_seen = matches[-1].group(1).strip()
+                    for match in reversed(matches):
+                        inner = match.group(1).strip()
+                        prior = self.session_agent_system_prompt.get(sid)
+                        if prior == inner:
+                            start, end = match.span()
+                            new_text = new_text[:start] + new_text[end:]
+                            # limpiar huecos de líneas creados al quitar el bloque
+                            new_text = re.sub(r"\n{3,}", "\n\n", new_text)
+                    if new_text != text:
+                        changed = True
+                        block = {**block, "text": new_text}
+            new_prompt.append(block)
+
+        if last_seen is not None:
+            self.session_agent_system_prompt[sid] = last_seen
+        if not changed:
+            return params
+        return {**params, "prompt": new_prompt}
 
     def _augment_tool_frame(self, msg: dict) -> dict:
         """Añadir `_meta.kiro` honesto cuando se puede reconocer la identidad.
@@ -543,6 +599,7 @@ class Bridge:
             if not os.path.isabs(str(cwd)):
                 cwd = os.getcwd()
             self.session_id = params.get("sessionId") or ""
+            self.session_agent_system_prompt.pop(self.session_id, None)
             self.last_new_params = {"cwd": cwd, "mcpServers": params.get("mcpServers") or []}
             self.mcp_servers = [str(s.get("name")) for s in self.last_new_params["mcpServers"]
                                 if isinstance(s, dict) and s.get("name")]
@@ -571,7 +628,8 @@ class Bridge:
             return
 
         if method == "session/prompt":
-            cid = self.to_child("session/prompt", msg.get("params") or {}, kid, "prompt")
+            params = self._process_prompt_params(msg.get("params") or {})
+            cid = self.to_child("session/prompt", params, kid, "prompt")
             self.active_prompts.add(cid)
             return
 

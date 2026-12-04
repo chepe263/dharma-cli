@@ -59,6 +59,7 @@ Kiro Crew igual que con el `kiro-cli` real.
 - **Catálogo sano:** `DHARMA_MAX_MODELS` (default 256), `DHARMA_MAX_MODEL_ID_CHARS` (default 256), dedupe.
 - **`/usage` honesto:** `kiro-cli chat ... /usage` responde que no hay cuenta Kiro / `credits_plan`. No finge saldo Kiro. Uso real = OpenCode Go aparte.
 - **Unknown methods → -32601:** no `{}` como éxito falso.
+- **Dedup `[AGENT SYSTEM PROMPT]`:** por `sessionId`, si Kiro repite el bloque idéntico no se reenvía. `DHARMA_DEDUP_AGENT_SYSTEM_PROMPT=0` desactiva. `[SESSION CONTEXT]`, memoria, `[RUNTIME]`, `[CURRENT USER REQUEST]` no se tocan.
 
 Respecto al **steering**: OpenCode 2.x **no permite dos prompts a la vez**
 (está en su doc: “A session runs one prompt at a time”; por eso el gate nativo
