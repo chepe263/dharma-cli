@@ -15,7 +15,11 @@ Métodos traducidos:
   session/cancel           -> session/cancel
   session/close            -> session/close
   session/request_permission (del child) -> la misma petición al cliente kiro
-Todo lo demás se responde vacío para no bloquear el handshake de Kiro Crew.
+  session/set_mode         -> lee spec de ~/.kiro/agents y aplica `model`; NO
+                              convierte allowedTools en permiso silencioso
+  usage_update/config_option_update/session_info_update -> reenviados; modelo
+                              reportado a Kiro sin `opencode-go/`, NO créditos Kiro
+Cualquier OTRO método se responde -32601 (fail closed), no `{}` de éxito falso.
 """
 import hashlib
 import json
@@ -92,14 +96,18 @@ EMPTY_OK_METHODS = {
     "_kiro.dev/commands/execute",
 }
 
-# Actualizaciones que Kiro Crew sabe renderizar. El resto (usage_update,
-# available_commands_update, config_option_update, ...) se descarta.
+# Actualizaciones que Kiro Crew sabe renderizar. Además de texto/tools/plan,
+# reenviamos usage_update, config_option_update (modelo/effort) y session_info_update;
+# lo que Kiro no conoce se ignora, pero no escondemos estado real del backend.
 FORWARD_UPDATES = {
     "agent_message_chunk",
     "agent_thought_chunk",
     "tool_call",
     "tool_call_update",
     "plan",
+    "usage_update",
+    "config_option_update",
+    "session_info_update",
 }
 
 
@@ -147,6 +155,30 @@ def _map_set(key: str, session_id: str) -> None:
             json.dump(data, fh)
     except OSError as exc:  # noqa: BLE001
         d._log(f"no pude persistir el mapa de sesiones: {exc}")
+
+
+def _load_agent_spec(mode_id: str):
+    """Lee una spec de agente de `~/.kiro/agents/<mode>.json` sin escapes."""
+    name = str(mode_id or "").strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    root = os.environ.get("KIRO_AGENTS_DIR") or os.path.expanduser("~/.kiro/agents")
+    path = os.path.join(root, name + ".json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _display_model(model: str) -> str:
+    """ID que Kiro ve en su catálogo, sin prefijo `opencode-go/`."""
+    model = (model or "").strip()
+    for prefix in (d.OPENCODE_MODEL_PREFIX, "opencode-go/", "opencode/"):
+        if prefix and model.startswith(prefix):
+            return model[len(prefix):]
+    return model
 
 
 def _session_key(params: dict, cwd: str) -> str:
@@ -284,6 +316,8 @@ class Bridge:
         self.last_new_params = {}  # para reintentar session/new si un load falla
         self.pending_key = ""      # clave (chat) del session/new en curso
         self.init_waiting = None   # kiro_id del initialize
+        self.mcp_servers = []      # nombres de servidores MCP de la sesión
+        self.current_model = ""    # modelo activo, sin prefijo para Kiro
         self.child_env = dict(os.environ)
         # Para que OpenCode pida permiso por herramienta y Kiro Crew muestre la
         # tarjeta de aprobación. El usuario puede traer su propio valor.
@@ -324,12 +358,111 @@ class Bridge:
             },
         })
 
+    def _apply_mode(self, mode_id: str, sid: str) -> None:
+        """`session/set_mode` en kiro-cli activa una spec `kirocrew-skill-view-*`.
+        En el harness kiro-falso no podemos re-montar MCP mid-session, pero sí
+        aplicar `model` desde `~/.kiro/agents/<mode>.json`, responder éxito y
+        avisar con `_kiro.dev/agent/switched`. `tools`/`allowedTools`/`prompt`
+        ya los aplica Kiro Crew; `allowedTools` NO se convierte en permiso
+        silencioso: todo sigue pasando por `session/request_permission`.
+        """
+        spec = _load_agent_spec(mode_id)
+        if not spec:
+            return
+        model = str(spec.get("model") or "").strip()
+        if model and model != "auto":
+            d.ACTIVE_MODEL = model  # type: ignore[attr-defined]
+            self.to_child("session/set_config_option", {
+                "sessionId": sid, "configId": "model", "value": d._opencode_model_id(model),
+            }, None, "set_model")
+            self._emit_agent_switched(model)
+
     def _apply_model(self) -> None:
         """Fijar el modelo elegido también al restaurar una sesión."""
         model = d._opencode_model_id(d.ACTIVE_MODEL)
+        self.current_model = _display_model(model)
         self.to_child("session/set_config_option", {
             "sessionId": self.session_id, "configId": "model", "value": model,
         }, None, "set_model")
+        self._emit_agent_switched(model)
+
+    def _augment_tool_frame(self, msg: dict) -> dict:
+        """Añadir `_meta.kiro` honesto cuando se puede reconocer la identidad.
+
+        Kiro Crew NO usa `title` para herramientas sensibles; lee `_meta.kiro`
+        confiable. OpenCode emite tools nativas y MCP fusionadas como
+        `server_tool`. Si conocemos el servidor (session/new.mcpServers), lo
+        devolvemos como `@server/tool`. Nunca inventamos `kirocrew-core`.
+        """
+        params = msg.get("params") or {}
+        update = params.get("update") or {}
+        if not isinstance(update, dict):
+            return msg
+        title = str(update.get("name") or update.get("title") or "")
+        raw_input = update.get("rawInput")
+        raw_output = update.get("rawOutput")
+        kiro = {
+            "toolId": str(update.get("toolCallId") or ""),
+            "mcpServerName": "",
+            "mcpTool": None,
+            "raw_tool_params": raw_input if raw_input is not None else None,
+        }
+        server_tool = self._split_opencode_mcp(title)
+        if server_tool:
+            server, tool = server_tool
+            kiro["mcpServerName"] = server
+            kiro["mcpTool"] = {"identity": {"serverName": server, "toolName": tool}}
+            kiro["toolName"] = tool
+            kiro["wire_title"] = f"@{server}/{tool}"
+            kiro["toolId"] = f"@{server}/{tool}"
+        else:
+            kiro["toolName"] = title
+            kiro["wire_title"] = title
+        if raw_input is not None:
+            update["raw_tool_params"] = raw_input
+        if raw_output is not None:
+            update["raw_output"] = raw_output
+        meta = update.get("_meta") if isinstance(update.get("_meta"), dict) else {}
+        # Conservar `_meta.opencode/*` y mezclar `_meta.kiro`, no reemplazar.
+        existing_kiro = meta.get("kiro") if isinstance(meta.get("kiro"), dict) else {}
+        kiro.update({k: v for k, v in existing_kiro.items() if v not in (None, "", {})})
+        update["_meta"] = {**meta, "kiro": kiro}
+        return {**msg, "params": {**params, "update": update}}
+
+    def _split_opencode_mcp(self, title: str):
+        """OpenCode fusiona MCP como `server_tool`; devuelve `(server, tool)`.
+        Sanitiza `[A-Za-z0-9_-]`; conserva el nombre original del servidor.
+        """
+        import re
+        def safe(s):
+            return re.sub(r"[^A-Za-z0-9_-]", "_", s)
+        for server in self.mcp_servers:
+            prefix = safe(server) + "_"
+            if title.startswith(prefix) and len(title) > len(prefix):
+                return server, title[len(prefix):]
+        return None
+
+    def _emit_agent_switched(self, model: str) -> None:
+        """Kiro usa `_kiro.dev/agent/switched` para fijar `_resolved_model_id`.
+        Mandamos el id del catálogo Kiro (sin `opencode-go/`), no el wire id."""
+        shown = _display_model(model)
+        if not shown or shown == "auto":
+            return
+        self.current_model = shown
+        msg = {"jsonrpc": "2.0", "method": "_kiro.dev/agent/switched",
+               "params": {"sessionId": self.session_id, "model": shown}}
+        _dump("dharma->kiro", msg)
+        self.to_kiro(msg)
+        self._emit_metadata()
+
+    def _emit_metadata(self) -> None:
+        """`_kiro.dev/metadata` honesto: NO añade créditos Kiro. `meteringUsage`
+        vacío => +0 credits; usage real de OpenCode Go va por `usage_update`.
+        """
+        msg = {"jsonrpc": "2.0", "method": "_kiro.dev/metadata",
+               "params": {"sessionId": self.session_id, "meteringUsage": []}}
+        _dump("dharma->kiro", msg)
+        self.to_kiro(msg)
 
     def _send_steer(self, sid: str, text: str) -> None:
         """Steer real: segundo session/prompt SOLO cuando no hay turno activo.
@@ -389,6 +522,8 @@ class Bridge:
             if not os.path.isabs(str(cwd)):
                 cwd = os.getcwd()
             self.last_new_params = {"cwd": cwd, "mcpServers": params.get("mcpServers") or []}
+            self.mcp_servers = [str(s.get("name")) for s in self.last_new_params["mcpServers"]
+                                if isinstance(s, dict) and s.get("name")]
             self.pending_key = _session_key(params, cwd)
             existing = _map_get(self.pending_key)
             if existing:
@@ -409,6 +544,8 @@ class Bridge:
                 cwd = os.getcwd()
             self.session_id = params.get("sessionId") or ""
             self.last_new_params = {"cwd": cwd, "mcpServers": params.get("mcpServers") or []}
+            self.mcp_servers = [str(s.get("name")) for s in self.last_new_params["mcpServers"]
+                                if isinstance(s, dict) and s.get("name")]
             self.pending_key = _session_key(params, cwd)
             self.to_child("session/load", {
                 "sessionId": self.session_id,
@@ -422,6 +559,8 @@ class Bridge:
             if chosen and chosen != "auto":
                 model = d._opencode_model_id(str(chosen))
                 d._save_model(str(chosen))
+                d.ACTIVE_MODEL = str(chosen)  # type: ignore[attr-defined]
+                self.current_model = _display_model(model)
                 self.to_child("session/set_config_option", {
                     "sessionId": params.get("sessionId") or self.session_id,
                     "configId": "model", "value": model,
@@ -482,6 +621,9 @@ class Bridge:
             return
 
         if method == "session/set_mode":
+            params = msg.get("params") or {}
+            self._apply_mode(str(params.get("modeId") or ""),
+                             params.get("sessionId") or self.session_id)
             self.reply_kiro(kid, {})
             return
 
@@ -506,8 +648,11 @@ class Bridge:
             upd = (msg.get("params") or {}).get("update") or {}
             if upd.get("sessionUpdate") not in FORWARD_UPDATES:
                 return
+            out = msg
+            if upd.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                out = self._augment_tool_frame(msg)
             self.to_kiro({"jsonrpc": "2.0", "method": "session/update",
-                          "params": msg.get("params")})
+                          "params": out.get("params")})
             return
 
         if method == "session/request_permission":
