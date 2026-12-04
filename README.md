@@ -51,6 +51,15 @@ Traduce `initialize`, `session/new`, `session/set_model`
 sesión y `session/request_permission`. Las herramientas y sus tarjetas llegan a
 Kiro Crew igual que con el `kiro-cli` real.
 
+### Compatibilidad Kiro Crew añadida
+
+- **Modelo real reportado a Kiro:** reenviamos `usage_update`, `config_option_update`, `session_info_update`, `_kiro.dev/metadata` y `_kiro.dev/agent/switched` con el id sin `opencode-go/`. `meteringUsage` vacío + `rate_multiplier=0`: NO se inventan créditos Kiro.
+- **`session/set_mode`:** se lee `~/.kiro/agents/<mode>.json`; se aplica `model`; `tools`/`allowedTools`/`prompt` los sigue aplicando Kiro; `allowedTools` NO se convierte en permiso silencioso.
+- **`_meta.kiro` en tools:** identidad MCP reconocida (`mcpServerName`, `mcpTool.identity`, `wire_title`, `@server/tool`, `rawInput`), sin inventar `kirocrew-core`.
+- **Catálogo sano:** `DHARMA_MAX_MODELS` (default 256), `DHARMA_MAX_MODEL_ID_CHARS` (default 256), dedupe.
+- **`/usage` honesto:** `kiro-cli chat ... /usage` responde que no hay cuenta Kiro / `credits_plan`. No finge saldo Kiro. Uso real = OpenCode Go aparte.
+- **Unknown methods → -32601:** no `{}` como éxito falso.
+
 Respecto al **steering**: OpenCode 2.x **no permite dos prompts a la vez**
 (está en su doc: “A session runs one prompt at a time”; por eso el gate nativo
 de Kiro solo certifica 1.x). El puente no finge lo que no puede hacer:

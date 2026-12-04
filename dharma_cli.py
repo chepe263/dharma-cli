@@ -178,17 +178,35 @@ def _bind_session(kiro_session_id: str) -> None:
 # SSO requirement. Shapes captured verbatim from `kiro-cli 2.24.0` on the host.
 
 
+try:
+    MAX_MODEL_ID_CHARS = max(1, int(os.environ.get("DHARMA_MAX_MODEL_ID_CHARS", "256")))
+except ValueError:
+    MAX_MODEL_ID_CHARS = 256
+try:
+    MAX_MODELS = max(1, int(os.environ.get("DHARMA_MAX_MODELS", "256")))
+except ValueError:
+    MAX_MODELS = 256
+
+
+def _clean_model_ids(ids, fallback_model: str) -> list:
+    """Dedupe, recorta y acota para no romper el registro de Kiro Crew."""
+    out = []
+    seen = set()
+    candidates = [fallback_model] + [str(m) for m in ids if str(m).strip()]
+    for mid in candidates:
+        mid = mid.strip()
+        if not mid or len(mid) > MAX_MODEL_ID_CHARS or mid in seen:
+            continue
+        seen.add(mid)
+        out.append(mid)
+        if len(out) >= MAX_MODELS:
+            break
+    return out
+
+
 def _catalog_from_ids(ids, fallback_model: str) -> dict:
     """Map a list of model ids to the shape KiroCrew parses."""
-    if not ids:
-        return {"models": [
-            {"model_name": "auto", "description": "dharma default", "model_id": "auto",
-             "context_window_tokens": 128000, "rate_multiplier": 0.0, "rate_unit": "Free"},
-            {"model_name": fallback_model, "description": f"dharma model ({fallback_model})",
-             "model_id": fallback_model, "context_window_tokens": 128000,
-             "rate_multiplier": 0.0, "rate_unit": "Free"},
-        ], "default_model": "auto"}
-    ordered = [fallback_model] + [m for m in ids if m != fallback_model]
+    ordered = _clean_model_ids(ids, fallback_model)
     return {"models": [
         {"model_name": mid, "description": f"dharma: {mid}", "model_id": mid,
          "context_window_tokens": 128000, "rate_multiplier": 0.0, "rate_unit": "Free"}
@@ -292,6 +310,19 @@ def _handle_one_shot() -> bool:
     # falla, cae al modelo configurado (para no dejar el selector vacío).
     if argv[0] == "chat" and "--list-models" in argv:
         print(json.dumps(_list_models_catalog()))
+        return True
+
+    # `kiro-cli chat --no-interactive ... /usage` (Kiro usage scrape).
+    # NO fingimos créditos Kiro: no hay login Kiro real. Mensaje claro y NO
+    # `credits_plan`, para que Kiro no cuente esto como saldo verificado.
+    if argv[0] == "chat" and any(a == "/usage" for a in argv):
+        print("dharma: no Kiro account; no Kiro credit plan available. "
+              "OpenCode Go usage is separate (opencode.ai/inference/go/v1/usage).")
+        return True
+
+    # `kiro-cli chat --help` — el probe de agent-engine no debe caer al ACP.
+    if argv[0] == "chat" and "--help" in argv:
+        print("Usage: kiro-cli chat [OPTIONS] [MESSAGE]\n  --list-models --format json\n  --no-interactive\n  /usage")
         return True
 
     # `kiro-cli login ...` — nothing to do; a faux backend needs no SSO.
