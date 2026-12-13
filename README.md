@@ -60,6 +60,7 @@ Kiro Crew igual que con el `kiro-cli` real.
 - **Modelo dinámico:** `DHARMA_OPENCODE_MODEL` vacío = resolver en vivo. OpenCode rota sus modelos stealth/free y sus nombres cambian, así que si el configurado no existe se elige otro `-free` (`DHARMA_OPENCODE_FREE_PREFERENCE`, default `subq-savant`; esta semana se prefiere SubQ Savant 1.4 Free por ser free e ilimitado). **Nunca** se deja el default del servidor, que puede ser de pago. Si un prompt falla sin emitir texto (rate-limit, región), se reintenta con otro free.
 - **`/usage` honesto:** `kiro-cli chat ... /usage` responde que no hay cuenta Kiro / `credits_plan`. No finge saldo Kiro. Uso real = OpenCode Go aparte.
 - **Unknown methods → -32601:** no `{}` como éxito falso.
+- **Imágenes:** el `initialize` reenvía `promptCapabilities` de OpenCode (incluye `image: true`). Sin eso Kiro sustituye cada imagen por *“[image not attached: this agent does not accept images]”* y el bloque nunca llega. Las imágenes subidas viven en `~/.kiro/crew/uploads/` y el hijo ACP puede leerlas.
 - **Dedup `[AGENT SYSTEM PROMPT]`:** por `sessionId`, si Kiro repite el bloque idéntico no se reenvía. `DHARMA_DEDUP_AGENT_SYSTEM_PROMPT=0` desactiva. `[SESSION CONTEXT]`, memoria, `[RUNTIME]`, `[CURRENT USER REQUEST]` no se tocan.
 
 Respecto al **steering**: OpenCode 2.x **no permite dos prompts a la vez**

@@ -119,6 +119,9 @@ def handshake(c, sid=None):
         raise Fail("initialize: dialecto kiro incorrecto")
     if not result.get("agentCapabilities", {}).get("loadSession"):
         raise Fail("initialize: loadSession no está anunciado")
+    if not result.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
+        raise Fail("initialize: promptCapabilities.image no está anunciado "
+                   "(Kiro descartaría las imágenes)")
     if sid is None:
         c.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
             "cwd": HERE, "mcpServers": [],

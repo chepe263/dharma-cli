@@ -882,11 +882,20 @@ class Bridge:
 
         if kind == "initialize":
             self.init_waiting = None
+            # Kiro Crew reutiliza las conversaciones con session/load en vez de
+            # crear una sesión nueva en cada arranque/worker efímero.
+            capabilities = {"loadSession": True}
+            # promptCapabilities es el ÚNICO gate para adjuntar imágenes: si no
+            # se anuncia image=true, Kiro sustituye cada imagen por el texto
+            # "[image not attached: this agent does not accept images]" y el
+            # bloque nunca llega. Se reenvía lo que OpenCode declara de verdad.
+            child_caps = (((result or {}).get("agentCapabilities") or {})
+                          .get("promptCapabilities"))
+            if isinstance(child_caps, dict) and child_caps:
+                capabilities["promptCapabilities"] = child_caps
             self.reply_kiro(kid, {
                 "protocolVersion": KIRO_PROTOCOL_VERSION,
-                # Kiro Crew reutiliza las conversaciones con session/load en vez
-                # de crear una sesión nueva en cada arranque/worker efímero.
-                "agentCapabilities": {"loadSession": True},
+                "agentCapabilities": capabilities,
                 "agentInfo": {"name": "dharma-cli (opencode acp bridge)",
                               "version": "2.27.0"},
             })
