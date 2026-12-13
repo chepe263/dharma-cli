@@ -466,7 +466,7 @@ class Bridge:
 
     def _pick_free(self, free) -> str:
         """Un free de la lista: preferimos opencode/ y luego substrings de
-        DHARMA_OPENCODE_FREE_PREFERENCE (default 'tidepool'). La preferencia es
+        DHARMA_OPENCODE_FREE_PREFERENCE (default 'subq-savant'). La preferencia es
         solo un orden: si el modelo stealth rota de nombre, se usa otro free."""
         if not free:
             return ""
@@ -474,7 +474,7 @@ class Bridge:
         same = [m for m in free if m.startswith(default_provider)]
         pool = same or free
         prefs = [p.strip().lower() for p in
-                 os.environ.get("DHARMA_OPENCODE_FREE_PREFERENCE", "tidepool").split(",")
+                 os.environ.get("DHARMA_OPENCODE_FREE_PREFERENCE", "subq-savant").split(",")
                  if p.strip()]
         for pref in prefs:
             hit = [m for m in pool if pref in m.lower()]
