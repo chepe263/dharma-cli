@@ -92,13 +92,21 @@ if BACKEND == "opencode-cli":
     BACKEND = "opencode-acp"
 OPENCODE_BIN = os.environ.get("DHARMA_OPENCODE_BIN", "opencode").strip() or "opencode"
 OPENCODE_MODEL_PREFIX = os.environ.get("DHARMA_OPENCODE_MODEL_PREFIX", "opencode-go/").strip()
+# Proveedor por defecto de OpenCode (los modelos free viven en opencode/).
+OPENCODE_DEFAULT_PROVIDER = os.environ.get(
+    "DHARMA_OPENCODE_DEFAULT_PROVIDER", "opencode").strip() or "opencode"
+# Proveedores a excluir del catálogo (coma-separados), p.ej. una llave de
+# OpenRouter con miles de modelos que sepultan los que sí importan.
+OPENCODE_HIDE_PROVIDERS = {
+    p.strip() for p in os.environ.get("DHARMA_OPENCODE_HIDE_PROVIDERS", "").split(",")
+    if p.strip()
+}
 OPENCODE_EXTRA_ARGS = shlex.split(os.environ.get("DHARMA_OPENCODE_EXTRA_ARGS", ""))
 if BACKEND == "opencode-acp":
-    _oc_model = os.environ.get("DHARMA_OPENCODE_MODEL", "").strip()
-    if _oc_model:
-        MODEL = _oc_model
-    elif not os.environ.get("DHARMA_MODEL"):
-        MODEL = "hy4-flash-free"  # gratis en OpenCode Go, con tools
+    # Vacío = resolver en vivo: OpenCode rota sus modelos stealth/free y sus
+    # nombres cambian, así que NO se fija ninguno aquí. El puente elige un
+    # `-free` del catálogo real que anuncia la sesión ACP.
+    MODEL = os.environ.get("DHARMA_OPENCODE_MODEL", "").strip()
 
 _OPENCODE_SESSIONS = {}  # sessionId ACP -> sessionId de `opencode run`
 
@@ -182,17 +190,28 @@ try:
     MAX_MODEL_ID_CHARS = max(1, int(os.environ.get("DHARMA_MAX_MODEL_ID_CHARS", "256")))
 except ValueError:
     MAX_MODEL_ID_CHARS = 256
+# Kiro Crew rechaza el catálogo por encima de 512 ids / 256 chars por id, así que
+# el tope por defecto queda justo por debajo de su límite en vez de recortar de más.
 try:
-    MAX_MODELS = max(1, int(os.environ.get("DHARMA_MAX_MODELS", "256")))
+    MAX_MODELS = max(1, min(512, int(os.environ.get("DHARMA_MAX_MODELS", "500"))))
 except ValueError:
-    MAX_MODELS = 256
+    MAX_MODELS = 500
 
 
 def _clean_model_ids(ids, fallback_model: str) -> list:
-    """Dedupe, recorta y acota para no romper el registro de Kiro Crew."""
+    """Dedupe, recorta y acota para no romper el registro de Kiro Crew.
+
+    El fallback solo se antepone si EXISTE en la lista: los modelos stealth de
+    OpenCode rotan de nombre y anunciar uno muerto deja al picker con una
+    entrada fantasma.
+    """
     out = []
     seen = set()
-    candidates = [fallback_model] + [str(m) for m in ids if str(m).strip()]
+    candidates = [str(m) for m in ids if str(m).strip()]
+    if fallback_model in candidates:
+        candidates = [fallback_model] + [m for m in candidates if m != fallback_model]
+    elif not candidates:
+        candidates = [fallback_model]
     for mid in candidates:
         mid = mid.strip()
         if not mid or len(mid) > MAX_MODEL_ID_CHARS or mid in seen:
@@ -207,30 +226,64 @@ def _clean_model_ids(ids, fallback_model: str) -> list:
 def _catalog_from_ids(ids, fallback_model: str) -> dict:
     """Map a list of model ids to the shape KiroCrew parses."""
     ordered = _clean_model_ids(ids, fallback_model)
-    return {"models": [
-        {"model_name": mid, "description": f"dharma: {mid}", "model_id": mid,
-         "context_window_tokens": 128000, "rate_multiplier": 0.0, "rate_unit": "Free"}
-        for mid in ordered
-    ], "default_model": fallback_model}
+
+    def entry(mid: str) -> dict:
+        # `-free` es una heurística del NOMBRE, no una garantía de precio: no
+        # marcamos como Free lo que no sabemos. El coste real lo reporta OpenCode.
+        is_free = mid.endswith("-free")
+        return {"model_name": mid, "description": f"dharma: {mid}", "model_id": mid,
+                "context_window_tokens": 128000,
+                "rate_multiplier": 0.0 if is_free else 1.0,
+                "rate_unit": "Free" if is_free else ""}
+
+    # Default: el configurado si existe; si no, un free; nunca un id fantasma ni
+    # el primero de la lista (que puede ser de pago).
+    if fallback_model in ordered:
+        default = fallback_model
+    else:
+        default = next((m for m in ordered if m.endswith("-free")),
+                       ordered[0] if ordered else "auto")
+    return {"models": [entry(mid) for mid in ordered], "default_model": default}
 
 
 def _opencode_models_catalog() -> dict:
-    """Model list from `opencode models`, with the provider prefix stripped so the
-    picker sends ids dharma can map back with _opencode_model_id()."""
+    """Model list from `opencode models`, ordered so the interesting ones survive
+    the cap.
+
+    `opencode models` prints hundreds of ids and the catalog is capped, so plain
+    file order dropped the `opencode/*` free models (tidepool-alpha-free among
+    them) before Kiro ever saw them. We keep:
+      1. the configured provider (`DHARMA_OPENCODE_MODEL_PREFIX`, default
+         opencode-go/), with the prefix stripped so the picker round-trips
+         through _opencode_model_id();
+      2. the default OpenCode provider (`opencode/`, where the free models
+         live), id kept WHOLE because stripping it would make
+         _opencode_model_id() wrongly re-prefix it with opencode-go/;
+      3. everything else, as it came.
+    """
     try:
         out = subprocess.run([OPENCODE_BIN, "models"], capture_output=True,
                              text=True, timeout=25).stdout
-        ids = []
-        for line in out.splitlines():
+        ranked = []
+        for idx, line in enumerate(out.splitlines()):
             mid = line.strip()
             if not mid:
                 continue
-            if "/" in mid:
-                prefix, name = mid.split("/", 1)
-                ids.append(name if prefix + "/" == OPENCODE_MODEL_PREFIX else mid)
+            provider = mid.split("/", 1)[0] if "/" in mid else ""
+            if provider and provider in OPENCODE_HIDE_PROVIDERS:
+                continue
+            if mid.startswith(OPENCODE_MODEL_PREFIX):
+                # Prefijo propio: se recorta para que el picker lo devuelva y
+                # _opencode_model_id() lo vuelva a poner.
+                ranked.append((0, idx, mid[len(OPENCODE_MODEL_PREFIX):]))
+            elif mid.startswith(OPENCODE_DEFAULT_PROVIDER + "/"):
+                # Free models de OpenCode: el id COMPLETO, porque recortarlo
+                # haría que _opencode_model_id() lo prefijara con opencode-go/.
+                ranked.append((1, idx, mid))
             else:
-                ids.append(mid)
-        return _catalog_from_ids(ids, MODEL)
+                ranked.append((2, idx, mid))
+        ranked.sort()
+        return _catalog_from_ids([mid for _rank, _idx, mid in ranked], MODEL)
     except Exception as e:  # noqa: BLE001
         _log(f"list-models: `opencode models` falló ({type(e).__name__}: {e}); usando fallback")
         return _catalog_from_ids([], MODEL)

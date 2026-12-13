@@ -61,6 +61,7 @@ class Client:
                    "params": {"sessionId": sid,
                               "prompt": [{"type": "text", "text": text}]}})
         chunks, tools, permissions = [], set(), 0
+        thoughts = []
         deadline = time.time() + deadline_secs
         while time.time() < deadline:
             msg = self.read()
@@ -77,12 +78,19 @@ class Client:
                 su = upd.get("sessionUpdate")
                 if su == "agent_message_chunk":
                     chunks.append((upd.get("content") or {}).get("text", ""))
+                elif su == "agent_thought_chunk":
+                    thoughts.append((upd.get("content") or {}).get("text", ""))
                 elif su in ("tool_call", "tool_call_update"):
                     tools.add(su)
             elif msg.get("id") == rid and "method" not in msg:
+                if "error" in msg:
+                    raise Fail(f"error del prompt: {msg['error']}")
                 stop = msg.get("result", {}).get("stopReason", "")
                 if stop not in ("end_turn", ""):
                     raise Fail(f"stopReason={stop}")
+                if not chunks and thoughts:
+                    raise Fail(f"el modelo solo emitió razonamiento ({sum(len(t) for t in thoughts)} chars), "
+                               f"sin texto final: {''.join(thoughts)[:200]!r}")
                 return "".join(chunks).strip(), tools, permissions
         raise Fail("timeout esperando la respuesta de OpenCode")
 

@@ -329,6 +329,14 @@ class Bridge:
         self.mcp_servers = []      # nombres de servidores MCP de la sesión
         self.current_model = ""    # modelo activo, sin prefijo para Kiro
         self.session_agent_system_prompt = {}  # sid -> último system idéntico
+        # Modelos que el servidor ACP anunció en session/new|load y su default.
+        # El default puede ser de PAGO: nunca lo dejamos sin fijar uno explícito.
+        self.available_models = []
+        self.served_default_model = ""
+        self.current_wire_model = ""   # id exacto en uso (con proveedor)
+        # Un proceso puede servir VARIAS sesiones (AcpRuntime), así que el
+        # estado de cada prompt va por cid, no en un único hueco.
+        self.prompt_states = {}        # cid -> {kid, params, sid, text, tried}
         self.child_env = dict(os.environ)
         # Para que OpenCode pida permiso por herramienta y Kiro Crew muestre la
         # tarjeta de aprobación. El usuario puede traer su propio valor.
@@ -359,8 +367,9 @@ class Bridge:
             msg["result"] = result if result is not None else {}
         self.to_kiro(msg)
 
-    def _reply_session(self, kiro_id) -> None:
+    def _reply_session(self, kiro_id, result=None) -> None:
         """Respuesta común a session/new y session/load en dialecto kiro."""
+        self._capture_models(result)
         self.reply_kiro(kiro_id, {
             "sessionId": self.session_id,
             "modes": {
@@ -382,16 +391,81 @@ class Bridge:
             return
         model = str(spec.get("model") or "").strip()
         if model and model != "auto":
+            resolved = self._resolve_opencode_model(model)
             d.ACTIVE_MODEL = model  # type: ignore[attr-defined]
+            self.current_wire_model = resolved
             self.to_child("session/set_config_option", {
-                "sessionId": sid, "configId": "model", "value": d._opencode_model_id(model),
+                "sessionId": sid, "configId": "model", "value": resolved,
             }, None, "set_model")
-            self._emit_agent_switched(model)
+            self._emit_agent_switched(resolved)
+
+    def _capture_models(self, result) -> None:
+        for opt in (result or {}).get("configOptions") or []:
+            if not isinstance(opt, dict) or opt.get("id") != "model":
+                continue
+            values = [str(o.get("value")) for o in opt.get("options") or []
+                      if isinstance(o, dict) and o.get("value")]
+            if values:
+                self.available_models = values
+            self.served_default_model = str(opt.get("currentValue") or "")
+
+    def _resolve_opencode_model(self, requested: str) -> str:
+        """Un id VÁLIDO para set_config_option, nunca el default caro.
+
+        Orden: el pedido si existe -> el mismo nombre en otro proveedor ->
+        un modelo free (preferimos `opencode/` y el fallback configurable).
+        Sin catálogo conocido no se adivina: se devuelve el pedido tal cual.
+        """
+        wanted = d._opencode_model_id(requested)
+        available = self.available_models
+        if not available:
+            return wanted
+        if wanted in available:
+            return wanted
+        name = wanted.split("/", 1)[-1]
+        same = [m for m in available if m.split("/", 1)[-1] == name]
+        if same:
+            free = [m for m in same if m.endswith("-free")]
+            return (free or same)[0]
+        free = [m for m in available if m.endswith("-free")]
+        if free:
+            configured = os.environ.get("DHARMA_OPENCODE_FREE_FALLBACK", "").strip()
+            if configured and configured in available:
+                return configured
+            return self._pick_free(free)
+        d._log(f"WARNING: {wanted!r} no existe y no hay modelos free; "
+               f"queda el default del servidor {self.served_default_model!r}")
+        return self.served_default_model or wanted
+
+    def _pick_free(self, free) -> str:
+        """Un free de la lista: preferimos opencode/ y luego substrings de
+        DHARMA_OPENCODE_FREE_PREFERENCE (default 'tidepool'). La preferencia es
+        solo un orden: si el modelo stealth rota de nombre, se usa otro free."""
+        if not free:
+            return ""
+        default_provider = d.OPENCODE_DEFAULT_PROVIDER + "/"
+        same = [m for m in free if m.startswith(default_provider)]
+        pool = same or free
+        prefs = [p.strip().lower() for p in
+                 os.environ.get("DHARMA_OPENCODE_FREE_PREFERENCE", "tidepool").split(",")
+                 if p.strip()]
+        for pref in prefs:
+            hit = [m for m in pool if pref in m.lower()]
+            if hit:
+                return hit[0]
+        return pool[0]
+
+    def _next_free_model(self, tried) -> str:
+        """Otro modelo free no intentado, para reintentar tras un error del proveedor."""
+        return self._pick_free(
+            [m for m in self.available_models if m.endswith("-free") and m not in tried])
 
     def _apply_model(self) -> None:
         """Fijar el modelo elegido también al restaurar una sesión."""
-        model = d._opencode_model_id(d.ACTIVE_MODEL)
+        model = self._resolve_opencode_model(d.ACTIVE_MODEL)
         self.current_model = _display_model(model)
+        self.current_wire_model = model
+        d._log(f"modelo aplicado: {model}")
         self.to_child("session/set_config_option", {
             "sessionId": self.session_id, "configId": "model", "value": model,
         }, None, "set_model")
@@ -613,24 +687,30 @@ class Bridge:
         if method == "session/set_model":
             params = msg.get("params") or {}
             chosen = params.get("modelId") or params.get("model") or ""
+            # "auto" también se fija explícitamente: el default del servidor
+            # puede ser un modelo de PAGO, así que nunca lo dejamos pasar.
+            resolved = self._resolve_opencode_model(str(chosen))
             if chosen and chosen != "auto":
-                model = d._opencode_model_id(str(chosen))
                 d._save_model(str(chosen))
                 d.ACTIVE_MODEL = str(chosen)  # type: ignore[attr-defined]
-                self.current_model = _display_model(model)
-                self.to_child("session/set_config_option", {
-                    "sessionId": params.get("sessionId") or self.session_id,
-                    "configId": "model", "value": model,
-                }, kid, "set_model")
-                d._log(f"set_model -> {model}")
-            else:
-                self.reply_kiro(kid, {})
+            self.current_model = _display_model(resolved)
+            self.current_wire_model = resolved
+            self.to_child("session/set_config_option", {
+                "sessionId": params.get("sessionId") or self.session_id,
+                "configId": "model", "value": resolved,
+            }, kid, "set_model")
+            d._log(f"set_model {chosen or 'auto'} -> {resolved}")
             return
 
         if method == "session/prompt":
             params = self._process_prompt_params(msg.get("params") or {})
             cid = self.to_child("session/prompt", params, kid, "prompt")
             self.active_prompts.add(cid)
+            self.prompt_states[cid] = {
+                "kid": kid, "params": params,
+                "sid": params.get("sessionId") or self.session_id,
+                "text": 0, "tried": {self.current_wire_model},
+            }
             return
 
         # Kiro Crew steering (kiro-cli `_session/steer`). OpenCode 2.x NO admite
@@ -706,6 +786,12 @@ class Bridge:
             upd = (msg.get("params") or {}).get("update") or {}
             if upd.get("sessionUpdate") not in FORWARD_UPDATES:
                 return
+            if upd.get("sessionUpdate") == "agent_message_chunk" and self.prompt_states:
+                sid = (msg.get("params") or {}).get("sessionId") or ""
+                size = len(str((upd.get("content") or {}).get("text") or ""))
+                for state in self.prompt_states.values():
+                    if not sid or state["sid"] == sid:
+                        state["text"] += size
             out = msg
             if upd.get("sessionUpdate") in ("tool_call", "tool_call_update"):
                 out = self._augment_tool_frame(msg)
@@ -746,6 +832,24 @@ class Bridge:
 
         if kind == "prompt":
             self.active_prompts.discard(cid)
+            st = self.prompt_states.pop(cid, None)
+            # Los stealth/free models rotan y se caen (rate-limit, región): si el
+            # prompt falló SIN emitir texto, probamos otro free en la misma sesión.
+            if error and st and st["text"] == 0:
+                nxt = self._next_free_model(st["tried"])
+                if nxt:
+                    st["tried"].add(nxt)
+                    self.current_wire_model = nxt
+                    d._log(f"prompt falló en el modelo actual "
+                           f"({(error.get('data') or {}).get('errorName', 'error')}); "
+                           f"reintento con {nxt}")
+                    self.to_child("session/set_config_option", {
+                        "sessionId": st["sid"], "configId": "model", "value": nxt,
+                    }, None, "set_model")
+                    new_cid = self.to_child("session/prompt", st["params"], kid, "prompt")
+                    self.active_prompts.add(new_cid)
+                    self.prompt_states[new_cid] = st
+                    return
             self.reply_kiro(kid, result, error)
             return
 
@@ -768,7 +872,7 @@ class Bridge:
             if self.pending_key:
                 _map_set(self.pending_key, self.session_id)
             d._log(f"opencode acp session ({kind}): {self.session_id}")
-            self._reply_session(kid)
+            self._reply_session(kid, result)
             self._apply_model()
             return
 
@@ -777,7 +881,7 @@ class Bridge:
                 d._log(f"session/load falló, creando una nueva: {error}")
                 self.to_child("session/new", dict(self.last_new_params), kid, "load_retry")
                 return
-            self._reply_session(kid)
+            self._reply_session(kid, result)
             self._apply_model()
             return
 
