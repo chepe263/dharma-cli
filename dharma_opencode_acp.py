@@ -183,11 +183,14 @@ def _load_agent_spec(mode_id: str):
 
 
 def _display_model(model: str) -> str:
-    """ID que Kiro ve en su catálogo, sin prefijo `opencode-go/`."""
+    """ID que Kiro ve en su catálogo: solo se recorta el prefijo CONFIGURADO.
+
+    Los ids de otros proveedores (`opencode/...`) se dejan enteros: recortarlos
+    haría que _opencode_model_id() los re-prefijara con opencode-go/ al volver.
+    """
     model = (model or "").strip()
-    for prefix in (d.OPENCODE_MODEL_PREFIX, "opencode-go/", "opencode/"):
-        if prefix and model.startswith(prefix):
-            return model[len(prefix):]
+    if d.OPENCODE_MODEL_PREFIX and model.startswith(d.OPENCODE_MODEL_PREFIX):
+        return model[len(d.OPENCODE_MODEL_PREFIX):]
     return model
 
 
@@ -368,15 +371,39 @@ class Bridge:
         self.to_kiro(msg)
 
     def _reply_session(self, kiro_id, result=None) -> None:
-        """Respuesta común a session/new y session/load en dialecto kiro."""
+        """Respuesta común a session/new y session/load en dialecto kiro.
+
+        Incluye `models.currentModelId` con el modelo REAL: Kiro lo guarda como
+        `_resolved_model_id`, lo muestra en el chip y lo usa para atribuir el
+        turno en las filas de usage. Sin él, Kiro no sabe qué modelo corrió y
+        registra el turno con modelo en blanco ("unknown").
+        """
         self._capture_models(result)
-        self.reply_kiro(kiro_id, {
+        resolved = self._resolve_opencode_model(d.ACTIVE_MODEL)
+        self.current_wire_model = resolved
+        self.current_model = _display_model(resolved)
+        payload = {
             "sessionId": self.session_id,
             "modes": {
                 "currentModeId": self.agent,
                 "availableModes": [{"id": self.agent, "name": self.agent, "description": ""}],
             },
-        })
+        }
+        if self.current_model:
+            # Igual que kiro-cli: se anuncia la lista COMPLETA (el picker la
+            # intersecta y excluye el actual; con una sola entrada queda vacío).
+            available = []
+            for wire in self.available_models:
+                shown = _display_model(wire)
+                if shown and shown not in available:
+                    available.append(shown)
+            if self.current_model not in available:
+                available.insert(0, self.current_model)
+            payload["models"] = {
+                "currentModelId": self.current_model,
+                "availableModels": [{"modelId": m, "name": m} for m in available],
+            }
+        self.reply_kiro(kiro_id, payload)
 
     def _apply_mode(self, mode_id: str, sid: str) -> None:
         """`session/set_mode` en kiro-cli activa una spec `kirocrew-skill-view-*`.

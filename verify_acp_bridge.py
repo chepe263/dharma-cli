@@ -123,7 +123,8 @@ def handshake(c, sid=None):
         c.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
             "cwd": HERE, "mcpServers": [],
         }})
-        sid = c.await_response(2).get("result", {}).get("sessionId")
+        r = c.await_response(2)
+        sid = (r.get("result") or {}).get("sessionId")
         if not sid:
             raise Fail("session/new sin sessionId")
     else:
@@ -133,6 +134,9 @@ def handshake(c, sid=None):
         r = c.await_response(2)
         if "error" in r or not r.get("result", {}).get("sessionId"):
             raise Fail(f"session/load falló: {r}")
+    models = (r.get("result") or {}).get("models") or {}
+    if not models.get("currentModelId"):
+        raise Fail(f"la respuesta no reportó models.currentModelId: {r.get('result')}")
     return sid
 
 
