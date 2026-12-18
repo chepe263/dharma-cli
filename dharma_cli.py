@@ -378,6 +378,28 @@ def _handle_one_shot() -> bool:
         print("Usage: kiro-cli chat [OPTIONS] [MESSAGE]\n  --list-models --format json\n  --no-interactive\n  /usage")
         return True
 
+    # `kiro-cli agent validate --path <spec>` — KiroCrew lo lanza por cada spec
+    # en cada arranque de sesión y solo mira si la salida contiene "is invalid".
+    # Sin este caso cae al puente ACP: arranca `opencode acp` entero y quema CPU
+    # durante 10-15 s para validar un JSON de 6 KB. Validar aquí es barato.
+    if argv[0] == "agent" and len(argv) > 1 and argv[1] == "validate":
+        path = ""
+        if "--path" in argv:
+            i = argv.index("--path")
+            if i + 1 < len(argv):
+                path = argv[i + 1]
+        elif len(argv) > 2 and not argv[2].startswith("-"):
+            path = argv[2]
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    spec = json.load(fh)
+                if not isinstance(spec, dict):
+                    raise ValueError("spec is not a JSON object")
+            except (OSError, ValueError) as e:  # noqa: BLE001
+                print(f"{path} is invalid: {e}")
+        return True
+
     # `kiro-cli login ...` — nothing to do; a faux backend needs no SSO.
     if argv[0] == "login":
         print("dharma: no login needed (API key from .env)")
