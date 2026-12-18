@@ -293,6 +293,7 @@ class _Lines:
         self.fd = fd
         self.buf = b""
         self.lines = []
+        self.eof = False
         os.set_blocking(fd, False)
 
     def pump(self) -> None:
@@ -302,8 +303,10 @@ class _Lines:
             except BlockingIOError:
                 return
             except OSError:
+                self.eof = True
                 return
             if not chunk:
+                self.eof = True
                 return
             self.buf += chunk
             while b"\n" in self.buf:
@@ -966,7 +969,12 @@ def main() -> int:
         while True:
             if bridge.child.poll() is not None and not child.lines:
                 break
-            readable, _, _ = select.select([kiro.fd, child.fd], [], [], 1.0)
+            # Un fd en EOF siempre se reporta como legible: si sigue en el
+            # select, el bucle gira al 100% de CPU. Se saca y se deja que el
+            # hijo termine de drenar su salida.
+            watch = [fd for fd in (kiro.fd, child.fd)
+                     if not (kiro if fd == kiro.fd else child).eof]
+            readable, _, _ = select.select(watch, [], [], 1.0)
             for fd in readable:
                 src = kiro if fd == kiro.fd else child
                 src.pump()
